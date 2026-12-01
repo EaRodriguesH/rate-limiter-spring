@@ -1,0 +1,20 @@
+spring:
+  application:
+    name: rate-limiter-demo
+  mvc:
+    problemdetails:
+      enabled: true
+
+rate-limiter:
+  enabled: true
+  capacity: 3
+  refill-tokens: 3
+  refill-period: 30s
+  idle-ttl: 5m
+  max-keys: 1000
+  key-header: X-API-Key
+  exclude-paths:
+    - /health
+
+server:
+  port: 8080
