@@ -6,6 +6,7 @@ import com.portfolio.ratelimiter.core.TokenBucketRateLimiter;
 import com.portfolio.ratelimiter.web.DefaultRateLimitKeyResolver;
 import com.portfolio.ratelimiter.web.RateLimitFilter;
 import com.portfolio.ratelimiter.web.RateLimitKeyResolver;
+import jakarta.servlet.Filter;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -14,7 +15,9 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplicat
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
+import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.time.Clock;
 
@@ -41,30 +44,32 @@ public class RateLimiterAutoConfiguration {
                 clock);
     }
 
-    @Bean
+    @Configuration(proxyBeanMethods = false)
     @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
-    @ConditionalOnClass(name = "jakarta.servlet.Filter")
-    @ConditionalOnMissingBean
-    public RateLimitKeyResolver rateLimitKeyResolver(RateLimiterProperties properties) {
-        return new DefaultRateLimitKeyResolver(properties.getKeyHeader());
-    }
+    @ConditionalOnClass({Filter.class, OncePerRequestFilter.class, ObjectMapper.class})
+    static class ServletWebRateLimiterConfiguration {
 
-    @Bean
-    @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
-    @ConditionalOnClass(name = "jakarta.servlet.Filter")
-    @ConditionalOnMissingBean(name = "rateLimitFilterRegistration")
-    public FilterRegistrationBean<RateLimitFilter> rateLimitFilterRegistration(
-            RateLimiter rateLimiter,
-            RateLimitKeyResolver keyResolver,
-            RateLimiterProperties properties,
-            ObjectMapper objectMapper) {
-        RateLimitFilter filter = new RateLimitFilter(
-                rateLimiter,
-                keyResolver,
-                properties.getExcludePaths(),
-                objectMapper);
-        FilterRegistrationBean<RateLimitFilter> registration = new FilterRegistrationBean<>(filter);
-        registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 10);
-        return registration;
+        @Bean
+        @ConditionalOnMissingBean
+        public RateLimitKeyResolver rateLimitKeyResolver(RateLimiterProperties properties) {
+            return new DefaultRateLimitKeyResolver(properties.getKeyStrategy(), properties.getKeyHeader());
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(name = "rateLimitFilterRegistration")
+        public FilterRegistrationBean<RateLimitFilter> rateLimitFilterRegistration(
+                RateLimiter rateLimiter,
+                RateLimitKeyResolver keyResolver,
+                RateLimiterProperties properties,
+                ObjectMapper objectMapper) {
+            RateLimitFilter filter = new RateLimitFilter(
+                    rateLimiter,
+                    keyResolver,
+                    properties.getExcludePaths(),
+                    objectMapper);
+            FilterRegistrationBean<RateLimitFilter> registration = new FilterRegistrationBean<>(filter);
+            registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 10);
+            return registration;
+        }
     }
 }

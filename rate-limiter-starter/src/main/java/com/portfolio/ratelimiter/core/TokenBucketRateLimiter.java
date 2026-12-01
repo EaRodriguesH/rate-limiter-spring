@@ -3,7 +3,6 @@ package com.portfolio.ratelimiter.core;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Comparator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -12,8 +11,12 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * Thread-safe in-memory token bucket rate limiter with injectable {@link Clock},
  * idle key expiration ({@code idleTtl}), and bounded memory ({@code maxKeys}).
+ * When {@code maxKeys} is reached and no idle keys can be evicted, new unseen keys
+ * are rejected (fail-closed) rather than evicting active/blocked keys.
  */
 public class TokenBucketRateLimiter implements RateLimiter {
+
+    public static final Duration MAX_REFILL_PERIOD = Duration.ofDays(365);
 
     private final long capacity;
     private final long refillTokens;
@@ -23,6 +26,7 @@ public class TokenBucketRateLimiter implements RateLimiter {
     private final Clock clock;
     private final ConcurrentHashMap<String, BucketState> buckets = new ConcurrentHashMap<>();
     private final Object evictionLock = new Object();
+    private volatile Instant lastFullEvictionSweep = Instant.EPOCH;
 
     public TokenBucketRateLimiter(
             long capacity,
@@ -40,8 +44,14 @@ public class TokenBucketRateLimiter implements RateLimiter {
         if (refillPeriod == null || refillPeriod.isZero() || refillPeriod.isNegative()) {
             throw new IllegalArgumentException("refillPeriod must be positive");
         }
+        if (refillPeriod.compareTo(MAX_REFILL_PERIOD) > 0) {
+            throw new IllegalArgumentException("refillPeriod must not exceed " + MAX_REFILL_PERIOD.toDays() + " days");
+        }
         if (idleTtl == null || idleTtl.isZero() || idleTtl.isNegative()) {
             throw new IllegalArgumentException("idleTtl must be positive");
+        }
+        if (idleTtl.compareTo(refillPeriod) < 0) {
+            throw new IllegalArgumentException("idleTtl must be >= refillPeriod");
         }
         if (maxKeys < 1) {
             throw new IllegalArgumentException("maxKeys must be >= 1");
@@ -59,14 +69,22 @@ public class TokenBucketRateLimiter implements RateLimiter {
         String key = (rawKey == null || rawKey.isBlank()) ? "anonymous" : rawKey.trim();
         Instant now = Instant.now(clock);
 
-        if (!buckets.containsKey(key) && buckets.size() >= maxKeys) {
-            ensureCapacityForNewKey(now);
+        if (!buckets.containsKey(key) && !reserveSlotForNewKey(now)) {
+            long retryAfter = Math.max(1L, (refillPeriodNanos + 999_999_999L) / 1_000_000_000L);
+            return RateLimitDecision.reject(capacity, retryAfter);
         }
 
         AtomicReference<RateLimitDecision> decisionRef = new AtomicReference<>();
         buckets.compute(key, (k, existing) -> {
             BucketState state = existing;
-            if (state == null || isExpired(state, now)) {
+            if (state == null) {
+                if (buckets.size() >= maxKeys) {
+                    long retryAfter = Math.max(1L, (refillPeriodNanos + 999_999_999L) / 1_000_000_000L);
+                    decisionRef.set(RateLimitDecision.reject(capacity, retryAfter));
+                    return null;
+                }
+                state = new BucketState(capacity, now, now);
+            } else if (isExpired(state, now)) {
                 state = new BucketState(capacity, now, now);
             } else {
                 refill(state, now);
@@ -83,10 +101,6 @@ public class TokenBucketRateLimiter implements RateLimiter {
             return state;
         });
 
-        if (buckets.size() > maxKeys) {
-            trimToMaxKeys(now);
-        }
-
         return decisionRef.get();
     }
 
@@ -100,6 +114,22 @@ public class TokenBucketRateLimiter implements RateLimiter {
         return evictExpired(Instant.now(clock));
     }
 
+    private boolean reserveSlotForNewKey(Instant now) {
+        if (buckets.size() < maxKeys) {
+            return true;
+        }
+        synchronized (evictionLock) {
+            if (buckets.size() < maxKeys) {
+                return true;
+            }
+            if (Duration.between(lastFullEvictionSweep, now).toMillis() >= 1000L || lastFullEvictionSweep.equals(Instant.EPOCH)) {
+                evictExpired(now);
+                lastFullEvictionSweep = now;
+            }
+            return buckets.size() < maxKeys;
+        }
+    }
+
     private int evictExpired(Instant now) {
         int removed = 0;
         for (Map.Entry<String, BucketState> entry : buckets.entrySet()) {
@@ -110,41 +140,6 @@ public class TokenBucketRateLimiter implements RateLimiter {
             }
         }
         return removed;
-    }
-
-    private void ensureCapacityForNewKey(Instant now) {
-        synchronized (evictionLock) {
-            if (buckets.size() < maxKeys) {
-                return;
-            }
-            evictExpired(now);
-            while (buckets.size() >= maxKeys) {
-                if (!evictOldestKey()) {
-                    break;
-                }
-            }
-        }
-    }
-
-    private void trimToMaxKeys(Instant now) {
-        synchronized (evictionLock) {
-            if (buckets.size() <= maxKeys) {
-                return;
-            }
-            evictExpired(now);
-            while (buckets.size() > maxKeys) {
-                if (!evictOldestKey()) {
-                    break;
-                }
-            }
-        }
-    }
-
-    private boolean evictOldestKey() {
-        return buckets.entrySet().stream()
-                .min(Comparator.comparing(e -> e.getValue().lastAccess))
-                .map(oldest -> buckets.remove(oldest.getKey(), oldest.getValue()))
-                .orElse(false);
     }
 
     private boolean isExpired(BucketState state, Instant now) {

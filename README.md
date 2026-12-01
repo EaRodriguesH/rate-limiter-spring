@@ -11,25 +11,25 @@ Projeto Maven multi-módulo em Java 21 + Spring Boot 3.5 composto por um **start
 
 ### Módulos
 
-- **`rate-limiter-starter`**: algoritmo `TokenBucketRateLimiter` com `Clock` injetável, filtro servlet `RateLimitFilter`, `RateLimitKeyResolver` plugável e autoconfiguração via `AutoConfiguration.imports`.
+- **`rate-limiter-starter`**: algoritmo `TokenBucketRateLimiter` com `Clock` injetável, filtro servlet `RateLimitFilter` (isolado em configuração condicional para não quebrar apps sem Spring Web), `RateLimitKeyResolver` plugável e autoconfiguração via `AutoConfiguration.imports`.
 - **`rate-limiter-demo`**: aplicação Spring Boot que importa o starter e expõe `/api/v1/echo` (limitado) e `/health` (excluído do limite).
 
 ### O que o código implementa
 
-- **Token Bucket configurável**: propriedades `rate-limiter.capacity`, `rate-limiter.refill-tokens`, `rate-limiter.refill-period`, `rate-limiter.idle-ttl`, `rate-limiter.max-keys`, `rate-limiter.key-header` e `rate-limiter.exclude-paths`.
+- **Token Bucket configurável**: propriedades `rate-limiter.capacity`, `rate-limiter.refill-tokens`, `rate-limiter.refill-period` (máx. 365 dias), `rate-limiter.idle-ttl` (exigido `>= refill-period`), `rate-limiter.max-keys`, `rate-limiter.key-strategy` (`IP` ou `HEADER`), `rate-limiter.key-header` e `rate-limiter.exclude-paths` (considerando `server.servlet.context-path`).
 - **Relógio injetável (`java.time.Clock`)**: testes avançam o tempo de forma determinística, sem `Thread.sleep`.
 - **Respostas HTTP padronizadas**:
   - Requisições permitidas recebem `X-RateLimit-Limit` e `X-RateLimit-Remaining`.
   - Requisições bloqueadas recebem `429 Too Many Requests`, cabeçalho `Retry-After` (em segundos) e corpo RFC 7807 (`application/problem+json`).
-- **Limite por chave**: usa o cabeçalho configurado (`X-API-Key` por padrão) e cai para `remoteAddr` quando ausente (sem confiar cegamente em `X-Forwarded-For`).
-- **Expiração de chaves ociosas + memória limitada**: chaves inativas além de `idle-ttl` expiram; quando `activeKeyCount` atinge `max-keys`, chaves expiradas são removidas e, se necessário, a chave menos recentemente acessada é descartada para manter o uso de memória estritamente limitado.
+- **Limite por IP por padrão (`key-strategy=IP`)**: usa `request.getRemoteAddr()`, impedindo que clientes burlem o limite inventando cabeçalhos `X-API-Key` ou `X-Forwarded-For`. A estratégia `key-strategy=HEADER` é opt-in e **só deve ser ativada quando um gateway ou filtro de autenticação anterior validar o cabeçalho**.
+- **Expiração de chaves ociosas + memória limitada (fail-closed)**: chaves inativas além de `idle-ttl` expiram. Quando `activeKeyCount` atinge `max-keys` e nenhuma chave está expirada, chaves novas desconhecidas são recusadas (`429`) em vez de descartar chaves ativas/bloqueadas — evitando que um flood de chaves zere a cota de clientes já bloqueados.
 - **Concorrência testada**: 50 threads simultâneas na mesma chave respeitam exatamente a capacidade configurada.
 
 ### Endpoints da aplicação de exemplo (`rate-limiter-demo`)
 
 | Método | Caminho | Descrição |
 |---|---|---|
-| `GET` | `/api/v1/echo?message=hello` | Endpoint protegido pelo filtro (padrão no demo: 3 requisições / 30s por chave) |
+| `GET` | `/api/v1/echo?message=hello` | Endpoint protegido pelo filtro (padrão no demo: 3 requisições / 30s por IP) |
 | `GET` | `/health` | Endpoint excluído do rate limiter (`exclude-paths`) |
 
 ### Como rodar e testar
@@ -51,22 +51,21 @@ java -jar rate-limiter-demo\target\rate-limiter-demo-1.0.0.jar
 ### Exemplos rápidos (Windows PowerShell 5.1+)
 
 ```powershell
-# 1. Três chamadas permitidas para a chave "client-1" (capacity = 3)
+# 1. Três chamadas permitidas para o IP local (capacity = 3)
 1..3 | ForEach-Object {
-  $r = Invoke-WebRequest -Uri "http://localhost:8080/api/v1/echo?message=ping$_" -Headers @{ "X-API-Key" = "client-1" }
+  $r = Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:8080/api/v1/echo?message=ping$_"
   Write-Output "Call $_ -> HTTP $($r.StatusCode) Remaining=$($r.Headers['X-RateLimit-Remaining'])"
 }
 
 # 2. Quarta chamada -> 429 Too Many Requests com Retry-After
 try {
-  Invoke-WebRequest -Uri "http://localhost:8080/api/v1/echo?message=ping4" -Headers @{ "X-API-Key" = "client-1" }
+  Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:8080/api/v1/echo?message=ping4" | Out-Null
 } catch {
   $resp = $_.Exception.Response
   Write-Output "Call 4 -> HTTP $([int]$resp.StatusCode) Retry-After=$($resp.Headers['Retry-After'])"
 }
 
-# 3. Outra chave continua liberada (200) e /health nunca é bloqueado
-Invoke-RestMethod -Uri "http://localhost:8080/api/v1/echo?message=other" -Headers @{ "X-API-Key" = "client-2" }
+# 3. /health é excluído do limite e continua respondendo 200
 Invoke-RestMethod -Uri "http://localhost:8080/health"
 ```
 
@@ -74,7 +73,7 @@ Invoke-RestMethod -Uri "http://localhost:8080/health"
 
 ```bash
 for i in 1 2 3 4; do
-  curl -i -s -H "X-API-Key: client-1" "http://localhost:8080/api/v1/echo?message=ping$i" | head -n 6
+  curl -i -s "http://localhost:8080/api/v1/echo?message=ping$i" | head -n 6
   echo "---"
 done
 
@@ -84,9 +83,10 @@ curl -s http://localhost:8080/health
 ### Decisões técnicas e limitações
 
 - **Estado local em memória (single-instance)**: adequado para instância única ou demonstração; em arquiteturas com múltiplas réplicas, cada instância mantém seu próprio contador (para limite global distribuído seria necessário um store compartilhado como Redis).
-- **Sem limpeza por thread em background**: a expiração de chaves ociosas ocorre sob demanda ao acessar a chave ou ao atingir `max-keys` (também exposta via `RateLimiter.evictExpired()`).
+- **Comportamento fail-closed sob saturação (`max-keys`)**: se `max-keys` for atingido por chaves ativas não expiradas, chaves novas recebem `429` até que entradas ociosas expirem após `idle-ttl`.
+- **Sem limpeza por thread em background**: a expiração de chaves ociosas ocorre sob demanda ao acessar a chave ou em varreduras espaçadas (no máximo 1×/s) quando `max-keys` é atingido (também exposta via `RateLimiter.evictExpired()`).
 - **Sem suporte a Spring WebFlux**: o filtro incluído destina-se a aplicações Spring MVC (Servlet).
-- **Resolução de IP sem `X-Forwarded-For`**: `DefaultRateLimitKeyResolver` usa `getRemoteAddr()` quando o cabeçalho de chave não está presente, evitando falsificação de cabeçalhos; aplicações atrás de proxy confiável devem configurar `ForwardedHeaderFilter` ou registrar um `RateLimitKeyResolver` próprio.
+- **Resolução de IP sem `X-Forwarded-For`**: `DefaultRateLimitKeyResolver` usa `getRemoteAddr()` por padrão; aplicações atrás de proxy confiável devem configurar `ForwardedHeaderFilter` ou registrar um `RateLimitKeyResolver` próprio.
 
 ---
 
@@ -97,25 +97,25 @@ Multi-module Maven project in Java 21 + Spring Boot 3.5 consisting of a **reusab
 
 ### Modules
 
-- **`rate-limiter-starter`**: `TokenBucketRateLimiter` with injectable `Clock`, servlet `RateLimitFilter`, pluggable `RateLimitKeyResolver`, and Spring Boot auto-configuration via `AutoConfiguration.imports`.
+- **`rate-limiter-starter`**: `TokenBucketRateLimiter` with injectable `Clock`, servlet `RateLimitFilter` (isolated in a conditional web configuration so non-web apps start cleanly), pluggable `RateLimitKeyResolver`, and Spring Boot auto-configuration via `AutoConfiguration.imports`.
 - **`rate-limiter-demo`**: Spring Boot application depending on the starter, exposing `/api/v1/echo` (rate-limited) and `/health` (excluded).
 
 ### What the code implements
 
-- **Configurable Token Bucket**: properties `rate-limiter.capacity`, `rate-limiter.refill-tokens`, `rate-limiter.refill-period`, `rate-limiter.idle-ttl`, `rate-limiter.max-keys`, `rate-limiter.key-header`, and `rate-limiter.exclude-paths`.
+- **Configurable Token Bucket**: properties `rate-limiter.capacity`, `rate-limiter.refill-tokens`, `rate-limiter.refill-period` (max 365 days), `rate-limiter.idle-ttl` (enforced `>= refill-period`), `rate-limiter.max-keys`, `rate-limiter.key-strategy` (`IP` or `HEADER`), `rate-limiter.key-header`, and `rate-limiter.exclude-paths` (aware of `server.servlet.context-path`).
 - **Injectable clock (`java.time.Clock`)**: tests advance time deterministically without `Thread.sleep`.
 - **Standardized HTTP responses**:
   - Allowed requests include `X-RateLimit-Limit` and `X-RateLimit-Remaining`.
   - Rejected requests return `429 Too Many Requests`, `Retry-After` (in seconds), and an RFC 7807 `ProblemDetail` (`application/problem+json`) body.
-- **Per-key limiting**: resolves the key from the configured header (`X-API-Key` by default) and falls back to `remoteAddr` (never blindly trusting `X-Forwarded-For`).
-- **Idle key expiration & bounded memory**: keys idle longer than `idle-ttl` expire; once `activeKeyCount` reaches `max-keys`, expired keys are evicted first and, if still full, the least-recently-accessed key is removed to strictly bound memory.
+- **IP-based limiting by default (`key-strategy=IP`)**: uses `request.getRemoteAddr()`, preventing clients from bypassing limits with arbitrary `X-API-Key` or `X-Forwarded-For` headers. `key-strategy=HEADER` is opt-in and **must only be enabled when an upstream gateway or authentication filter validates the header**.
+- **Idle key expiration & fail-closed bounded memory**: keys idle longer than `idle-ttl` expire. When `activeKeyCount` reaches `max-keys` and no keys are expired, unseen keys are rejected (`429`) instead of evicting active/blocked keys — preventing key-flood attacks from resetting a blocked client's quota.
 - **Tested concurrency**: 50 concurrent threads hitting the same key respect the configured capacity exactly.
 
 ### Demo application endpoints (`rate-limiter-demo`)
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/v1/echo?message=hello` | Rate-limited endpoint (demo default: 3 requests / 30s per key) |
+| `GET` | `/api/v1/echo?message=hello` | Rate-limited endpoint (demo default: 3 requests / 30s per IP) |
 | `GET` | `/health` | Excluded from rate limiting (`exclude-paths`) |
 
 ### How to run and test
@@ -137,22 +137,21 @@ java -jar rate-limiter-demo\target\rate-limiter-demo-1.0.0.jar
 ### Quick examples (Windows PowerShell 5.1+)
 
 ```powershell
-# 1. Three allowed requests for key "client-1" (capacity = 3)
+# 1. Three allowed requests from the local IP (capacity = 3)
 1..3 | ForEach-Object {
-  $r = Invoke-WebRequest -Uri "http://localhost:8080/api/v1/echo?message=ping$_" -Headers @{ "X-API-Key" = "client-1" }
+  $r = Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:8080/api/v1/echo?message=ping$_"
   Write-Output "Call $_ -> HTTP $($r.StatusCode) Remaining=$($r.Headers['X-RateLimit-Remaining'])"
 }
 
 # 2. Fourth request -> 429 Too Many Requests with Retry-After
 try {
-  Invoke-WebRequest -Uri "http://localhost:8080/api/v1/echo?message=ping4" -Headers @{ "X-API-Key" = "client-1" }
+  Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:8080/api/v1/echo?message=ping4" | Out-Null
 } catch {
   $resp = $_.Exception.Response
   Write-Output "Call 4 -> HTTP $([int]$resp.StatusCode) Retry-After=$($resp.Headers['Retry-After'])"
 }
 
-# 3. Another key is still allowed (200) and /health is never rate-limited
-Invoke-RestMethod -Uri "http://localhost:8080/api/v1/echo?message=other" -Headers @{ "X-API-Key" = "client-2" }
+# 3. /health is excluded from rate limiting and keeps returning 200
 Invoke-RestMethod -Uri "http://localhost:8080/health"
 ```
 
@@ -160,7 +159,7 @@ Invoke-RestMethod -Uri "http://localhost:8080/health"
 
 ```bash
 for i in 1 2 3 4; do
-  curl -i -s -H "X-API-Key: client-1" "http://localhost:8080/api/v1/echo?message=ping$i" | head -n 6
+  curl -i -s "http://localhost:8080/api/v1/echo?message=ping$i" | head -n 6
   echo "---"
 done
 
@@ -170,6 +169,7 @@ curl -s http://localhost:8080/health
 ### Technical decisions and limitations
 
 - **In-memory single-instance state**: suited for single-instance services or local demos; across multiple replicas each JVM keeps its own buckets (global rate limiting requires a shared store such as Redis).
-- **No background cleanup thread**: idle key expiration happens lazily on access or when reaching `max-keys` (also available via `RateLimiter.evictExpired()`).
+- **Fail-closed under `max-keys` saturation**: if `max-keys` is full of non-expired keys, unseen keys receive `429` until idle entries expire after `idle-ttl`.
+- **No background cleanup thread**: idle key expiration runs lazily on access or at most once per second when `max-keys` is reached (also available via `RateLimiter.evictExpired()`).
 - **Servlet-only filter**: the built-in filter targets Spring MVC (Servlet) and does not include a reactive WebFlux filter.
-- **No blind `X-Forwarded-For` trust**: `DefaultRateLimitKeyResolver` falls back to `getRemoteAddr()` to prevent header spoofing; apps behind trusted proxies should enable `ForwardedHeaderFilter` or provide a custom `RateLimitKeyResolver` bean.
+- **No blind `X-Forwarded-For` trust**: `DefaultRateLimitKeyResolver` uses `getRemoteAddr()` by default; apps behind trusted proxies should enable `ForwardedHeaderFilter` or provide a custom `RateLimitKeyResolver` bean.

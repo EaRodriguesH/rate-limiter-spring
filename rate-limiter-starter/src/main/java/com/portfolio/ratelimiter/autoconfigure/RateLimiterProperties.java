@@ -1,5 +1,7 @@
 package com.portfolio.ratelimiter.autoconfigure;
 
+import com.portfolio.ratelimiter.core.TokenBucketRateLimiter;
+import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -13,6 +15,11 @@ import java.util.List;
 @Validated
 @ConfigurationProperties(prefix = "rate-limiter")
 public class RateLimiterProperties {
+
+    public enum KeyStrategy {
+        IP,
+        HEADER
+    }
 
     private boolean enabled = true;
 
@@ -31,10 +38,30 @@ public class RateLimiterProperties {
     @Min(1)
     private int maxKeys = 10_000;
 
+    @NotNull
+    private KeyStrategy keyStrategy = KeyStrategy.IP;
+
     @NotBlank
     private String keyHeader = "X-API-Key";
 
     private List<String> excludePaths = new ArrayList<>(List.of("/health", "/actuator/health"));
+
+    @AssertTrue(message = "refillPeriod must be positive and at most 365 days")
+    public boolean isRefillPeriodValid() {
+        return refillPeriod != null
+                && !refillPeriod.isZero()
+                && !refillPeriod.isNegative()
+                && refillPeriod.compareTo(TokenBucketRateLimiter.MAX_REFILL_PERIOD) <= 0;
+    }
+
+    @AssertTrue(message = "idleTtl must be positive and >= refillPeriod")
+    public boolean isIdleTtlValid() {
+        return idleTtl != null
+                && !idleTtl.isZero()
+                && !idleTtl.isNegative()
+                && refillPeriod != null
+                && idleTtl.compareTo(refillPeriod) >= 0;
+    }
 
     public boolean isEnabled() {
         return enabled;
@@ -82,6 +109,14 @@ public class RateLimiterProperties {
 
     public void setMaxKeys(int maxKeys) {
         this.maxKeys = maxKeys;
+    }
+
+    public KeyStrategy getKeyStrategy() {
+        return keyStrategy;
+    }
+
+    public void setKeyStrategy(KeyStrategy keyStrategy) {
+        this.keyStrategy = keyStrategy;
     }
 
     public String getKeyHeader() {

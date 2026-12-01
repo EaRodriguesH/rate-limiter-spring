@@ -71,7 +71,7 @@ class TokenBucketRateLimiterTest {
     void shouldExpireIdleKeysAfterTtl() {
         MutableClock clock = new MutableClock(Instant.parse("2026-12-01T10:00:00Z"));
         TokenBucketRateLimiter limiter = new TokenBucketRateLimiter(
-                1, 1, Duration.ofMinutes(10), Duration.ofMinutes(2), 100, clock);
+                1, 1, Duration.ofMinutes(1), Duration.ofMinutes(2), 100, clock);
 
         assertThat(limiter.tryConsume("idle-client").allowed()).isTrue();
         assertThat(limiter.tryConsume("idle-client").allowed()).isFalse();
@@ -86,17 +86,41 @@ class TokenBucketRateLimiterTest {
     }
 
     @Test
-    void shouldBoundMemoryToMaxKeysUnderHighCardinalityTraffic() {
+    void shouldFailClosedWhenMaxKeysReachedWithoutResettingBlockedKeys() {
         MutableClock clock = new MutableClock(Instant.parse("2026-12-01T10:00:00Z"));
         int maxKeys = 20;
         TokenBucketRateLimiter limiter = new TokenBucketRateLimiter(
-                5, 5, Duration.ofMinutes(1), Duration.ofMinutes(5), maxKeys, clock);
+                2, 2, Duration.ofMinutes(1), Duration.ofMinutes(5), maxKeys, clock);
 
+        // Exhaust victim key so it is blocked
+        assertThat(limiter.tryConsume("victim-ip").allowed()).isTrue();
+        assertThat(limiter.tryConsume("victim-ip").allowed()).isTrue();
+        assertThat(limiter.tryConsume("victim-ip").allowed()).isFalse();
+
+        // Flood with 300 invented keys -> memory stays <= maxKeys, excess unseen keys are rejected
         for (int i = 0; i < 300; i++) {
             clock.advance(Duration.ofMillis(10));
             limiter.tryConsume("random-key-" + i);
             assertThat(limiter.activeKeyCount()).isLessThanOrEqualTo(maxKeys);
         }
+
+        // Victim MUST STILL be blocked (was not evicted to reset quota)
+        assertThat(limiter.tryConsume("victim-ip").allowed()).isFalse();
+    }
+
+    @Test
+    void shouldRejectInvalidDurationsAndIdleTtlShorterThanRefillPeriod() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-01T10:00:00Z"));
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new TokenBucketRateLimiter(
+                        3, 3, Duration.ofSeconds(30), Duration.ofSeconds(1), 100, clock))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("idleTtl");
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new TokenBucketRateLimiter(
+                        3, 3, Duration.ofDays(999_999_999L), Duration.ofDays(999_999_999L), 100, clock))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("refillPeriod");
     }
 
     @Test

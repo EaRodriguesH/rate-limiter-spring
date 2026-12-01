@@ -12,7 +12,7 @@ rate-limiter:
   refill-period: 30s
   idle-ttl: 5m
   max-keys: 1000
-  key-header: X-API-Key
+  key-strategy: IP
   exclude-paths:
     - /health
 
