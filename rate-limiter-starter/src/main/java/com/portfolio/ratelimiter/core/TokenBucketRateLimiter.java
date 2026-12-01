@@ -6,13 +6,17 @@ import java.time.Instant;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Thread-safe in-memory token bucket rate limiter with injectable {@link Clock},
- * idle key expiration ({@code idleTtl}), and bounded memory ({@code maxKeys}).
- * When {@code maxKeys} is reached and no idle keys can be evicted, new unseen keys
- * are rejected (fail-closed) rather than evicting active/blocked keys.
+ * idle key expiration ({@code idleTtl}), and strictly bounded memory ({@code maxKeys}).
+ * <p>
+ * A bucket is only eligible for idle eviction once it has been idle for at least {@code idleTtl}
+ * AND would already be refilled to full {@code capacity}, ensuring idle expiration never grants
+ * quota early. When {@code maxKeys} is reached and no keys can be evicted, new unseen keys are
+ * rejected (fail-closed) with a {@code Retry-After} derived from the earliest upcoming eviction.
  */
 public class TokenBucketRateLimiter implements RateLimiter {
 
@@ -25,6 +29,7 @@ public class TokenBucketRateLimiter implements RateLimiter {
     private final int maxKeys;
     private final Clock clock;
     private final ConcurrentHashMap<String, BucketState> buckets = new ConcurrentHashMap<>();
+    private final AtomicInteger keyCount = new AtomicInteger(0);
     private final Object evictionLock = new Object();
     private volatile Instant lastFullEvictionSweep = Instant.EPOCH;
 
@@ -69,22 +74,20 @@ public class TokenBucketRateLimiter implements RateLimiter {
         String key = (rawKey == null || rawKey.isBlank()) ? "anonymous" : rawKey.trim();
         Instant now = Instant.now(clock);
 
-        if (!buckets.containsKey(key) && !reserveSlotForNewKey(now)) {
-            long retryAfter = Math.max(1L, (refillPeriodNanos + 999_999_999L) / 1_000_000_000L);
-            return RateLimitDecision.reject(capacity, retryAfter);
+        if (!buckets.containsKey(key) && keyCount.get() >= maxKeys) {
+            maybeEvictExpired(now);
         }
 
         AtomicReference<RateLimitDecision> decisionRef = new AtomicReference<>();
         buckets.compute(key, (k, existing) -> {
             BucketState state = existing;
             if (state == null) {
-                if (buckets.size() >= maxKeys) {
-                    long retryAfter = Math.max(1L, (refillPeriodNanos + 999_999_999L) / 1_000_000_000L);
-                    decisionRef.set(RateLimitDecision.reject(capacity, retryAfter));
+                if (!tryAcquireKeySlot()) {
+                    decisionRef.set(RateLimitDecision.reject(capacity, computeMapFullRetryAfterSeconds(now)));
                     return null;
                 }
                 state = new BucketState(capacity, now, now);
-            } else if (isExpired(state, now)) {
+            } else if (isEvictable(state, now)) {
                 state = new BucketState(capacity, now, now);
             } else {
                 refill(state, now);
@@ -114,27 +117,37 @@ public class TokenBucketRateLimiter implements RateLimiter {
         return evictExpired(Instant.now(clock));
     }
 
-    private boolean reserveSlotForNewKey(Instant now) {
-        if (buckets.size() < maxKeys) {
-            return true;
-        }
-        synchronized (evictionLock) {
-            if (buckets.size() < maxKeys) {
+    private boolean tryAcquireKeySlot() {
+        while (true) {
+            int current = keyCount.get();
+            if (current >= maxKeys) {
+                return false;
+            }
+            if (keyCount.compareAndSet(current, current + 1)) {
                 return true;
             }
-            if (Duration.between(lastFullEvictionSweep, now).toMillis() >= 1000L || lastFullEvictionSweep.equals(Instant.EPOCH)) {
+        }
+    }
+
+    private void maybeEvictExpired(Instant now) {
+        synchronized (evictionLock) {
+            if (keyCount.get() < maxKeys) {
+                return;
+            }
+            if (lastFullEvictionSweep.equals(Instant.EPOCH)
+                    || Duration.between(lastFullEvictionSweep, now).toMillis() >= 1000L) {
                 evictExpired(now);
                 lastFullEvictionSweep = now;
             }
-            return buckets.size() < maxKeys;
         }
     }
 
     private int evictExpired(Instant now) {
         int removed = 0;
         for (Map.Entry<String, BucketState> entry : buckets.entrySet()) {
-            if (isExpired(entry.getValue(), now)) {
+            if (isEvictable(entry.getValue(), now)) {
                 if (buckets.remove(entry.getKey(), entry.getValue())) {
+                    keyCount.decrementAndGet();
                     removed++;
                 }
             }
@@ -142,8 +155,24 @@ public class TokenBucketRateLimiter implements RateLimiter {
         return removed;
     }
 
-    private boolean isExpired(BucketState state, Instant now) {
-        return !Duration.between(state.lastAccess, now).minus(idleTtl).isNegative();
+    /**
+     * A bucket can only be discarded if it has been idle for at least {@code idleTtl}
+     * AND has already refilled back to full {@code capacity}.
+     */
+    private boolean isEvictable(BucketState state, Instant now) {
+        if (Duration.between(state.lastAccess, now).minus(idleTtl).isNegative()) {
+            return false;
+        }
+        return projectedTokens(state, now) >= capacity;
+    }
+
+    private long projectedTokens(BucketState state, Instant now) {
+        long elapsedNanos = Duration.between(state.lastRefill, now).toNanos();
+        if (elapsedNanos <= 0) {
+            return state.tokens;
+        }
+        long tokensToAdd = (long) (((double) elapsedNanos / (double) refillPeriodNanos) * refillTokens);
+        return Math.min(capacity, state.tokens + Math.max(0L, tokensToAdd));
     }
 
     private void refill(BucketState state, Instant now) {
@@ -172,9 +201,31 @@ public class TokenBucketRateLimiter implements RateLimiter {
         return Math.max(1L, (remainingNanos + 999_999_999L) / 1_000_000_000L);
     }
 
+    private long computeMapFullRetryAfterSeconds(Instant now) {
+        long minSeconds = Long.MAX_VALUE;
+        for (BucketState state : buckets.values()) {
+            Instant idleReadyAt = state.lastAccess.plus(idleTtl);
+            long missingTokens = Math.max(0L, capacity - projectedTokens(state, now));
+            long nanosPerToken = Math.max(1L, (long) Math.ceil((double) refillPeriodNanos / (double) refillTokens));
+            Instant fullRefillAt = missingTokens == 0
+                    ? now
+                    : now.plusNanos(Math.multiplyExact(missingTokens, nanosPerToken));
+            Instant evictableAt = idleReadyAt.isAfter(fullRefillAt) ? idleReadyAt : fullRefillAt;
+            long remainingNanos = Math.max(1L, Duration.between(now, evictableAt).toNanos());
+            long seconds = Math.max(1L, (remainingNanos + 999_999_999L) / 1_000_000_000L);
+            if (seconds < minSeconds) {
+                minSeconds = seconds;
+            }
+        }
+        if (minSeconds == Long.MAX_VALUE) {
+            return Math.max(1L, (idleTtl.toNanos() + 999_999_999L) / 1_000_000_000L);
+        }
+        return minSeconds;
+    }
+
     private static final class BucketState {
-        long tokens;
-        Instant lastRefill;
+        volatile long tokens;
+        volatile Instant lastRefill;
         volatile Instant lastAccess;
 
         BucketState(long tokens, Instant lastRefill, Instant lastAccess) {

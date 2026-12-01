@@ -22,7 +22,7 @@ Projeto Maven multi-módulo em Java 21 + Spring Boot 3.5 composto por um **start
   - Requisições permitidas recebem `X-RateLimit-Limit` e `X-RateLimit-Remaining`.
   - Requisições bloqueadas recebem `429 Too Many Requests`, cabeçalho `Retry-After` (em segundos) e corpo RFC 7807 (`application/problem+json`).
 - **Limite por IP por padrão (`key-strategy=IP`)**: usa `request.getRemoteAddr()`, impedindo que clientes burlem o limite inventando cabeçalhos `X-API-Key` ou `X-Forwarded-For`. A estratégia `key-strategy=HEADER` é opt-in e **só deve ser ativada quando um gateway ou filtro de autenticação anterior validar o cabeçalho**.
-- **Expiração de chaves ociosas + memória limitada (fail-closed)**: chaves inativas além de `idle-ttl` expiram. Quando `activeKeyCount` atinge `max-keys` e nenhuma chave está expirada, chaves novas desconhecidas são recusadas (`429`) em vez de descartar chaves ativas/bloqueadas — evitando que um flood de chaves zere a cota de clientes já bloqueados.
+- **Expiração de chaves ociosas + memória limitada (fail-closed)**: chaves só ficam elegíveis para remoção quando estão ociosas há pelo menos `idle-ttl` **e** o balde já recarregou até `capacity`, impedindo que a inatividade devolva cota antes da hora. O teto `max-keys` é controlado atomicamente; quando cheio sem entradas elegíveis para remoção, chaves novas recebem `429` com `Retry-After` calculado até a próxima liberação real de vaga, mantendo chaves bloqueadas intactas.
 - **Concorrência testada**: 50 threads simultâneas na mesma chave respeitam exatamente a capacidade configurada.
 
 ### Endpoints da aplicação de exemplo (`rate-limiter-demo`)
@@ -108,7 +108,7 @@ Multi-module Maven project in Java 21 + Spring Boot 3.5 consisting of a **reusab
   - Allowed requests include `X-RateLimit-Limit` and `X-RateLimit-Remaining`.
   - Rejected requests return `429 Too Many Requests`, `Retry-After` (in seconds), and an RFC 7807 `ProblemDetail` (`application/problem+json`) body.
 - **IP-based limiting by default (`key-strategy=IP`)**: uses `request.getRemoteAddr()`, preventing clients from bypassing limits with arbitrary `X-API-Key` or `X-Forwarded-For` headers. `key-strategy=HEADER` is opt-in and **must only be enabled when an upstream gateway or authentication filter validates the header**.
-- **Idle key expiration & fail-closed bounded memory**: keys idle longer than `idle-ttl` expire. When `activeKeyCount` reaches `max-keys` and no keys are expired, unseen keys are rejected (`429`) instead of evicting active/blocked keys — preventing key-flood attacks from resetting a blocked client's quota.
+- **Idle key expiration & fail-closed bounded memory**: a key becomes eligible for eviction only after being idle for at least `idle-ttl` **and** refilling back to full `capacity`, so idleness never restores quota early. The `max-keys` cap is enforced atomically; when full with no evictable entries, unseen keys receive `429` with `Retry-After` calculated from the earliest upcoming eviction while keeping blocked keys intact.
 - **Tested concurrency**: 50 concurrent threads hitting the same key respect the configured capacity exactly.
 
 ### Demo application endpoints (`rate-limiter-demo`)

@@ -157,4 +157,87 @@ class TokenBucketRateLimiterTest {
             pool.shutdownNow();
         }
     }
+
+    @Test
+    void shouldNotRestoreFullQuotaEarlyWhenIdleTtlShorterThanFullRefill() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-01T10:00:00Z"));
+        // capacity=10, 1 token per 2s (full refill = 20s), idleTtl=2s
+        TokenBucketRateLimiter limiter = new TokenBucketRateLimiter(
+                10, 1, Duration.ofSeconds(2), Duration.ofSeconds(2), 100, clock);
+
+        for (int i = 0; i < 10; i++) {
+            assertThat(limiter.tryConsume("burst-client").allowed()).isTrue();
+        }
+        assertThat(limiter.tryConsume("burst-client").allowed()).isFalse();
+
+        // After 2.6s (> idleTtl, but only 1 token refilled), ONLY 1 request must be allowed
+        clock.advance(Duration.ofMillis(2600));
+        assertThat(limiter.tryConsume("burst-client").allowed()).isTrue();
+        assertThat(limiter.tryConsume("burst-client").allowed()).isFalse();
+        // Bucket is not full yet, so evictExpired must not drop it
+        assertThat(limiter.evictExpired()).isZero();
+
+        // After 20s idle (bucket fully refilled AND idle >= idleTtl), evictExpired drops it cleanly
+        clock.advance(Duration.ofSeconds(20));
+        assertThat(limiter.evictExpired()).isEqualTo(1);
+        assertThat(limiter.activeKeyCount()).isZero();
+    }
+
+    @Test
+    void shouldNeverExceedMaxKeysUnderHighConcurrency() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-01T10:00:00Z"));
+        int maxKeys = 10;
+        TokenBucketRateLimiter limiter = new TokenBucketRateLimiter(
+                5, 5, Duration.ofMinutes(1), Duration.ofMinutes(5), maxKeys, clock);
+
+        int threads = 64;
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Future<Integer>> futures = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                final int threadId = t;
+                futures.add(pool.submit(() -> {
+                    ready.countDown();
+                    start.await(5, TimeUnit.SECONDS);
+                    int observedMax = 0;
+                    for (int k = 0; k < 10; k++) {
+                        limiter.tryConsume("conc-key-" + threadId + "-" + k);
+                        observedMax = Math.max(observedMax, limiter.activeKeyCount());
+                    }
+                    return observedMax;
+                }));
+            }
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+
+            for (Future<Integer> f : futures) {
+                assertThat(f.get(15, TimeUnit.SECONDS)).isLessThanOrEqualTo(maxKeys);
+            }
+            assertThat(limiter.activeKeyCount()).isLessThanOrEqualTo(maxKeys);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void shouldReportAccurateRetryAfterWhenMapIsFull() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-01T10:00:00Z"));
+        // refillPeriod=2s, idleTtl=60s, maxKeys=2
+        TokenBucketRateLimiter limiter = new TokenBucketRateLimiter(
+                2, 2, Duration.ofSeconds(2), Duration.ofSeconds(60), 2, clock);
+
+        assertThat(limiter.tryConsume("k1").allowed()).isTrue();
+        assertThat(limiter.tryConsume("k2").allowed()).isTrue();
+
+        // Map is full; neither k1 nor k2 expires for 60s
+        RateLimitDecision rejected = limiter.tryConsume("k3");
+        assertThat(rejected.allowed()).isFalse();
+        assertThat(rejected.retryAfterSeconds()).isGreaterThanOrEqualTo(59L);
+
+        // After advancing by retryAfterSeconds, a slot opens and k3 is allowed
+        clock.advance(Duration.ofSeconds(rejected.retryAfterSeconds()));
+        assertThat(limiter.tryConsume("k3").allowed()).isTrue();
+    }
 }
